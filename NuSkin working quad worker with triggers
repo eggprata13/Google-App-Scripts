@@ -1,0 +1,619 @@
+
+/*******************************************************
+ * NuSkin Coverage Summaries — Quad Workers, parallel, adaptive batching
+ * - 4 shard workers (A–D), run in parallel (no global ScriptLock)
+ * - Checkpoint stores the NEXT ROW to process (no off-by-one rewrites)
+ * - Skips rows that already have "NS Summary" (never overwrites)
+ * - BATCH_SIZE=10 per API call; adaptive split (10→5→3→singles) on failure
+ * - response_format JSON enforced; per-item rescue as last resort
+ * - Heartbeat logs to "NuSkin Heartbeat" (START / BATCH_DONE / END)
+ *******************************************************/
+/* ===================== Config ===================== */
+const NS_BATCH_CFG = {
+  SHEET_NAME: 'output_mainstream',
+  COLS: { // input headers (case/space insensitive)
+    TITLE:   'Title',
+    OPENING: 'Opening Text',
+    HIT:     'Hit Sentence',
+    KEYWORDS:'Keywords',
+    URL:     'URL' // optional
+  },
+  // Bounded range
+  START_AT_ROW: 2,
+  END_AT_ROW: 33413,
+  // OpenAI
+  MODEL: 'gpt-4.1-mini',
+  TEMP: 0.1,
+  MAX_TOKENS: 1600, // headroom for ~10 items
+  // Batching & pacing
+  BATCH_SIZE: 10,                 // <— increased
+  MAX_RUNTIME_MS: 5 * 60 * 1000,  // 5 minutes per worker run
+  SLEEP_BETWEEN_BATCH_MS: 500,    // slightly quicker pacing
+  // Skip protection
+  SKIP_IF_HAS_OUTPUT: true,       // don't overwrite existing "NS Summary"
+  // Brand steer
+  BRAND_SET: ['Nu Skin','Amway','安利','Infinitus','无限极','Herbalife','康宝莱']
+};
+/* ===================== System + Guard ===================== */
+const NS_SYSTEM_PROMPT = [
+  'You are a bilingual media analyst (Chinese <> English).',
+  'For EACH input item, summarize & classify Chinese posts/sites about direct selling / health / skincare brands; output concise English fields.',
+  'IMPORTANT:',
+  '- “安利/安利一下” often = “recommend”, not the Amway brand.',
+  '- “安利股份” (AnLi Co., Ltd., SZ 300218) is NOT Amway and is unrelated.',
+  'If not about Nu Skin(如新), Amway(安利), Infinitus(无限极), Herbalife(康宝莱), or ecosystem, mark relevance = "No".',
+  'When relevance = "No", the non_relevance_reason MUST describe what it IS about, then note it is unrelated.'
+].join('\n');
+const NS_OUTPUT_GUARD = (
+`Return ONLY a valid JSON object with this shape (no extra text, no code fences):
+{
+  "items": [
+    {
+      "id": "string",                // copy from input
+      "summary": "string",
+      "narrative": "string",
+      "relevance": "Yes" | "No",
+      "non_relevance_reason": "string or null",
+      "category_main": "Policy & Compliance" | "Market & Brand" | "New Product Promotion" | "Social Responsibility" | "Internal Corporate",
+      "category_sub": "string",
+      "audience": "string",
+      "primary_brand": "string or null",
+      "brands_mentioned": ["..."],
+      "markets": ["..."]
+    }
+  ]
+}
+Rules:
+- "items" length MUST equal the number of provided items and preserve order.
+- If "relevance"="No", "non_relevance_reason" MUST say what the content IS about + that it’s unrelated.
+- If "relevance"="Yes", set "non_relevance_reason" to null.
+- NEVER map “安利股份” to Amway; unrelated.`).trim();
+/* ===================== Status heartbeat ===================== */
+function ns_statusInit_() {
+  const name = 'NuSkin Heartbeat';
+  const ss = SpreadsheetApp.getActive();
+  const sh = ss.getSheetByName(name) || ss.insertSheet(name);
+  if (sh.getLastRow() < 1) {
+    sh.getRange(1,1,1,9).setValues([[
+      'Timestamp','Worker','Run ID','Phase','BatchStart','Size','ItemsTried','ItemsWrote','Elapsed(ms)'
+    ]]).setFontWeight('bold');
+  }
+  return sh;
+}
+function ns_statusLog_(row) {
+  const sh = ns_statusInit_();
+  sh.appendRow(row);
+}
+function ns_now_() {
+  return Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyy-MM-dd'T'HH:mm:ss");
+}
+/* ===================== Output Block (11 cols) ===================== */
+function ns_outputBlockSpec_() {
+  return {
+    startHeader: 'NS Summary',
+    headers: [
+      'NS Summary',
+      'NS Narrative',
+      'NS Category (Main)',
+      'NS Category (Sub)',
+      'NS Audience',
+      'NS Primary Brand',
+      'NS Brands Mentioned',
+      'NS Markets',
+      'NS Relevance',
+      'NS Non-Relevance Reason',
+      'NS Parsed JSON (debug)'
+    ]
+  };
+}
+function ns_ensureHeaderBlock_(sh, spec) {
+  const headersRow = 1;
+  const lastCol = sh.getLastColumn();
+  const headers = sh.getRange(headersRow, 1, 1, Math.max(1, lastCol)).getValues()[0];
+  let startCol = headers.indexOf(spec.startHeader) + 1;
+  if (startCol <= 0) {
+    const writeCol = lastCol + 1;
+    sh.getRange(headersRow, writeCol, 1, spec.headers.length).setValues([spec.headers]);
+    return writeCol;
+  }
+  for (let i = 0; i < spec.headers.length; i++) {
+    const want = spec.headers[i], col = startCol + i;
+    if (headers[col - 1] !== want) sh.getRange(headersRow, col, 1, 1).setValue(want);
+  }
+  return startCol;
+}
+function ns_buildOutRow_(pObj, rawJson) {
+  const brands = Array.isArray(pObj.brands_mentioned) ? pObj.brands_mentioned.join(', ') : (pObj.brands_mentioned || '');
+  const markets = Array.isArray(pObj.markets) ? pObj.markets.join(', ') : (pObj.markets || '');
+  const rel = pObj.relevance || '';
+  const nonRel = rel === 'No' ? (pObj.non_relevance_reason || '') : (pObj.non_relevance_reason || '');
+  const raw = typeof rawJson === 'string' ? rawJson : JSON.stringify(pObj);
+  return [
+    pObj.summary || '',
+    pObj.narrative || '',
+    pObj.category_main || '',
+    pObj.category_sub || '',
+    pObj.audience || '',
+    pObj.primary_brand || '',
+    brands,
+    markets,
+    rel,
+    nonRel,
+    raw
+  ];
+}
+/* ===================== Small utils ===================== */
+function ns_t_(v) { return String(v == null ? '' : v).trim(); }
+function ns_key_(s) { return String(s || '').trim().toLowerCase(); }
+function ns_clip_(s, n) { s = ns_t_(s); return s.length <= n ? s : s.slice(0, n); }
+function ns_headerIndexLower_(sh) {
+  const headers = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0].map(ns_t_);
+  const hIdx = {}; headers.forEach((h, i) => h && (hIdx[h.toLowerCase()] = i));
+  return { headers, hIdx };
+}
+function ns_requireColsLower_(hIdx, names) {
+  const missing = [];
+  names.forEach(n => { if (hIdx[ns_key_(n)] == null) missing.push(n); });
+  if (missing.length) throw new Error('Missing column(s): ' + missing.join(', '));
+}
+function ns_sleep_(ms) { Utilities.sleep(ms); }
+/* ===================== OpenAI request builders ===================== */
+function ns_messagesForItems_(items) {
+  const payload = {
+    task: 'Summarize & classify each item independently; be concise.',
+    items: items.map(it => ({
+      id: it.id,
+      inputs: {
+        title:    ns_clip_(it.title,    260),
+        opening:  ns_clip_(it.opening,  420),
+        hit:      ns_clip_(it.hit,      240),
+        keywords: ns_clip_(it.keywords, 120),
+        url: it.url || ''
+      },
+      brand_focus_set: NS_BATCH_CFG.BRAND_SET
+    }))
+  };
+  return [
+    { role: 'system', content: NS_SYSTEM_PROMPT },
+    { role: 'user', content: JSON.stringify(payload) },
+    { role: 'assistant', content: NS_OUTPUT_GUARD }
+  ];
+}
+function ns_chatBody_(items) {
+  return {
+    model: NS_BATCH_CFG.MODEL,
+    temperature: NS_BATCH_CFG.TEMP,
+    max_tokens: NS_BATCH_CFG.MAX_TOKENS,
+    response_format: { type: 'json_object' }, // enforce strict JSON
+    messages: ns_messagesForItems_(items)
+  };
+}
+/* ===================== OpenAI calls ===================== */
+function ns_callBatch_(apiKey, items) {
+  const resp = UrlFetchApp.fetch('https://api.openai.com/v1/chat/completions', {
+    method: 'post',
+    contentType: 'application/json',
+    headers: { Authorization: 'Bearer ' + apiKey },
+    payload: JSON.stringify(ns_chatBody_(items)),
+    muteHttpExceptions: true
+  });
+  if (resp.getResponseCode() !== 200) return null;
+  const obj = ns_tryParseItemsObject_(resp.getContentText());
+  if (!obj || !Array.isArray(obj.items) || obj.items.length !== items.length) return null;
+  return obj.items;
+}
+function ns_callSingle_(apiKey, item) {
+  const objItems = ns_callBatch_(apiKey, [item]);
+  return (objItems && objItems.length === 1) ? objItems[0] : null;
+}
+/* Adaptive: try as a group, else split (10→5→3→singles) */
+function ns_callAdaptive_(apiKey, items) {
+  // try full batch first
+  let out = ns_callBatch_(apiKey, items);
+  if (out) return out;
+  // split into two
+  if (items.length >= 6) {
+    const mid = Math.floor(items.length / 2);
+    const left = ns_callAdaptive_(apiKey, items.slice(0, mid));
+    const right = ns_callAdaptive_(apiKey, items.slice(mid));
+    if (left && right) return left.concat(right);
+  }
+  // try triples (useful when one bad record breaks a half)
+  if (items.length >= 3) {
+    const res = [];
+    for (let i = 0; i < items.length; i += 3) {
+      const slice = items.slice(i, i + 3);
+      const r = ns_callBatch_(apiKey, slice);
+      if (!r) { // fallback to singles for that slice
+        for (let j = 0; j < slice.length; j++) {
+          res.push(ns_callSingle_(apiKey, slice[j]));
+          Utilities.sleep(50);
+        }
+      } else {
+        res.push.apply(res, r);
+      }
+    }
+    return res;
+  }
+  // singles
+  return [ns_callSingle_(apiKey, items[0])];
+}
+/* Helpers to parse Chat JSON wrapper */
+function ns_tryParseItemsObject_(chatJsonText) {
+  try {
+    const j = JSON.parse(chatJsonText);
+    const content = (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content || '').trim();
+    const cleaned = content.replace(/```json|```/g, '').trim();
+    try {
+      const obj = JSON.parse(cleaned);
+      if (obj && typeof obj === 'object' && obj.items) return obj;
+    } catch (_) {
+      const s = cleaned.indexOf('{'), e = cleaned.lastIndexOf('}');
+      if (s >= 0 && e > s) {
+        const obj = JSON.parse(cleaned.slice(s, e + 1));
+        if (obj && typeof obj === 'object' && obj.items) return obj;
+      }
+    }
+  } catch (_) {}
+  return null;
+}
+/* ===================== Core worker (parallel, with jitter + heartbeat) ===================== */
+function runNuSkinWorker_(workerName, shardStart, shardEnd) {
+  // Stagger starts so A/B/C/D don’t slam the API at the same second
+  const jitter = { A: 0, B: 8000, C: 16000, D: 24000 }[workerName] || 0;
+  if (jitter) Utilities.sleep(jitter);
+  const cfg = NS_BATCH_CFG;
+  const props = PropertiesService.getScriptProperties();
+  const checkpointKey = `NS_WORKER_${workerName}_NEXT_ROW`; // store NEXT row to process
+  const apiKey = props.getProperty('OPENAI_API_KEY');
+  if (!apiKey) throw new Error('❌ Set OPENAI_API_KEY in Script Properties.');
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sh = ss.getSheetByName(cfg.SHEET_NAME);
+  if (!sh) throw new Error('Missing sheet: ' + cfg.SHEET_NAME);
+  const { hIdx } = ns_headerIndexLower_(sh);
+  ns_requireColsLower_(hIdx, [cfg.COLS.TITLE, cfg.COLS.OPENING, cfg.COLS.HIT, cfg.COLS.KEYWORDS]);
+  const urlIdx = hIdx[ns_key_(cfg.COLS.URL)];
+  const numCols = sh.getLastColumn();
+  // Ensure output block and get "NS Summary" column
+  const spec = ns_outputBlockSpec_();
+  const outStartCol = ns_ensureHeaderBlock_(sh, spec);
+  // pointer = next unprocessed row (no off-by-one)
+  let nextRow = Number(props.getProperty(checkpointKey)) || shardStart;
+  if (!isFinite(nextRow) || nextRow < shardStart) nextRow = shardStart;
+  const startTime = Date.now();
+  const B = cfg.BATCH_SIZE;
+  const runId = Utilities.getUuid();
+  ns_statusLog_([ns_now_(), workerName, runId, 'START', '', '', '', '', '']);
+  while (Date.now() - startTime < cfg.MAX_RUNTIME_MS) {
+    if (nextRow > shardEnd) break;
+    const batchStart = nextRow;
+    const size = Math.min(B, shardEnd - batchStart + 1);
+    // Skip rows that already have output (no overwrite)
+    const summaryCells = sh.getRange(batchStart, outStartCol, size, 1).getValues();
+    const rows = sh.getRange(batchStart, 1, size, numCols).getValues();
+    const items = [];
+    const targets = []; // offsets we’ll write back to
+    for (let i = 0; i < size; i++) {
+      const hasOut = ns_t_(summaryCells[i][0]).length > 0;
+      if (cfg.SKIP_IF_HAS_OUTPUT && hasOut) continue;
+      const row = rows[i];
+      const title    = ns_t_(row[hIdx[ns_key_(cfg.COLS.TITLE)]]    );
+      const opening  = ns_t_(row[hIdx[ns_key_(cfg.COLS.OPENING)]]  );
+      const hit      = ns_t_(row[hIdx[ns_key_(cfg.COLS.HIT)]]      );
+      const keywords = ns_t_(row[hIdx[ns_key_(cfg.COLS.KEYWORDS)]] );
+      const url      = (urlIdx != null) ? ns_t_(row[urlIdx]) : '';
+      if (!title && !opening && !hit && !keywords) continue; // nothing to classify
+      items.push({ id: String(batchStart + i), title, opening, hit, keywords, url });
+      targets.push(i);
+    }
+    if (items.length === 0) {
+      nextRow = batchStart + size;
+      props.setProperty(checkpointKey, String(nextRow));
+      continue;
+    }
+    // adaptive batch call (10→5→3→singles)
+    let results = ns_callAdaptive_(apiKey, items);
+    // write each target row; re-check cell to avoid races
+    let wrote = 0;
+    for (let i = 0; i < items.length; i++) {
+      const src = items[i];
+      let pr = results && results[i];
+      if (!pr || typeof pr !== 'object') {
+        pr = {
+          summary: `(Fallback) ${[src.title, src.opening, src.hit].filter(Boolean).join(' ').slice(0,140) || 'No content'}`,
+          narrative: 'Fallback Classification',
+          relevance: 'No',
+          non_relevance_reason: 'Fallback due to API error',
+          category_main: 'Market & Brand',
+          category_sub: 'Unclassified',
+          audience: 'General Consumers',
+          primary_brand: null,
+          brands_mentioned: [],
+          markets: []
+        };
+      } else {
+        pr.summary = ns_t_(pr.summary);
+        pr.narrative = ns_t_(pr.narrative);
+        pr.relevance = /yes/i.test(ns_t_(pr.relevance)) ? 'Yes' : 'No';
+        pr.non_relevance_reason = pr.relevance === 'No'
+          ? (ns_t_(pr.non_relevance_reason) || 'Unrelated to focus brands.')
+          : null;
+        pr.category_main = ns_t_(pr.category_main);
+        pr.category_sub  = ns_t_(pr.category_sub);
+        pr.audience      = ns_t_(pr.audience);
+        pr.primary_brand = ns_t_(pr.primary_brand) || null;
+        if (!Array.isArray(pr.brands_mentioned)) pr.brands_mentioned = [];
+        if (!Array.isArray(pr.markets)) pr.markets = [];
+      }
+      const rowOffset = targets[i];
+      const rowNum = batchStart + rowOffset;
+      if (NS_BATCH_CFG.SKIP_IF_HAS_OUTPUT) {
+        const cur = ns_t_(sh.getRange(rowNum, outStartCol, 1, 1).getValue());
+        if (cur) continue; // someone else already filled it
+      }
+      const rowVals = ns_buildOutRow_(pr, JSON.stringify(pr));
+      sh.getRange(rowNum, outStartCol, 1, rowVals.length).setValues([rowVals]);
+      wrote++;
+    }
+    ns_statusLog_([ns_now_(), workerName, runId, 'BATCH_DONE', batchStart, size, items.length, wrote, Date.now() - startTime]);
+    nextRow = batchStart + size;                         // move window forward
+    props.setProperty(checkpointKey, String(nextRow));   // store NEXT row
+    ns_sleep_(NS_BATCH_CFG.SLEEP_BETWEEN_BATCH_MS);      // gentle pacing
+  }
+  ns_statusLog_([ns_now_(), workerName, runId, 'END', '', '', '', '', Date.now() - startTime]);
+}
+/* ===================== Worker wrappers (shards) ===================== */
+// Split 33,412 rows (2..33413) roughly evenly into 4 ranges:
+function runNuSkinWorkerA() { runNuSkinWorker_('A', 2,     8350); }
+function runNuSkinWorkerB() { runNuSkinWorker_('B', 8351,  16700); }
+function runNuSkinWorkerC() { runNuSkinWorker_('C', 16701, 25050); }
+function runNuSkinWorkerD() { runNuSkinWorker_('D', 25051, 33413); }
+/* ===================== Trigger helpers ===================== */
+function createAllNuSkinTriggers() {
+  ScriptApp.newTrigger('runNuSkinWorkerA').timeBased().everyMinutes(1).create();
+  Utilities.sleep(200);
+  ScriptApp.newTrigger('runNuSkinWorkerB').timeBased().everyMinutes(1).create();
+  Utilities.sleep(200);
+  ScriptApp.newTrigger('runNuSkinWorkerC').timeBased().everyMinutes(1).create();
+  Utilities.sleep(200);
+  ScriptApp.newTrigger('runNuSkinWorkerD').timeBased().everyMinutes(1).create();
+}
+function deleteAllNuSkinTriggers() {
+  const names = ['runNuSkinWorkerA','runNuSkinWorkerB','runNuSkinWorkerC','runNuSkinWorkerD'];
+  ScriptApp.getProjectTriggers().forEach(t => {
+    if (names.includes(t.getHandlerFunction())) ScriptApp.deleteTrigger(t);
+  });
+}
+function resetNuSkinWorker(workerName) {
+  PropertiesService.getScriptProperties().deleteProperty(`NS_WORKER_${workerName}_NEXT_ROW`);
+  Logger.log(`🔄 Reset checkpoint for worker ${workerName}`);
+}
+/* ===================== Optional: quick progress peek in logs ===================== */
+function ns_progressPeek() {
+  const props = PropertiesService.getScriptProperties();
+  const shards = { A:[2,8350], B:[8351,16700], C:[16701,25050], D:[25051,33413] };
+  let totalDone = 0, totalRows = 0;
+  for (const [name, [start,end]] of Object.entries(shards)) {
+    const nextRow = Number(props.getProperty(`NS_WORKER_${name}_NEXT_ROW`)) || start;
+    const done = Math.max(0, nextRow - start);
+    const shardTotal = end - start + 1;
+    totalDone += done; totalRows += shardTotal;
+    Logger.log(`Shard ${name}: ${done}/${shardTotal} rows done`);
+  }
+  Logger.log(`TOTAL: ${totalDone}/${totalRows} (${(100*totalDone/totalRows).toFixed(1)}%)`);
+}
+/* ===================== ETA banner (NuSkin Heartbeat) ===================== */
+/* ===================== ETA banner (side: col M onwards, historical snapshots) ===================== */
+/**
+ * Appends an ETA snapshot to "NuSkin Heartbeat", columns M→
+ * - Never writes to row 1 (so it won't overwrite the heartbeat header/logs)
+ * - Header goes in row 3, snapshots start at row 4 and append downward
+ */
+function ns_updateEtaBanner() {
+  const ss = SpreadsheetApp.getActive();
+  const hb = ns_statusInit_(); // ensures "NuSkin Heartbeat" exists
+  const data = ss.getSheetByName(NS_BATCH_CFG.SHEET_NAME);
+  if (!data) throw new Error('Missing data sheet: ' + NS_BATCH_CFG.SHEET_NAME);
+  // --- Find NS Summary col in the data sheet ---
+  const spec = ns_outputBlockSpec_();
+  const outStartCol = ns_ensureHeaderBlock_(data, spec);
+  // --- Count done/remaining over bounded range ---
+  const startRow = Math.max(2, NS_BATCH_CFG.START_AT_ROW || 2);
+  const lastRow = Math.min(data.getLastRow(), NS_BATCH_CFG.END_AT_ROW || data.getLastRow());
+  const totalRows = Math.max(0, lastRow - startRow + 1);
+  let done = 0;
+  if (totalRows > 0) {
+    const summaries = data.getRange(startRow, outStartCol, totalRows, 1).getValues();
+    for (let i = 0; i < summaries.length; i++) {
+      if (String(summaries[i][0] || '').trim()) done++;
+    }
+  }
+  const remaining = Math.max(0, totalRows - done);
+  // --- Rolling rows/min from last 10 minutes of heartbeat logs ---
+  const lr = hb.getLastRow();
+  let recent = [];
+  if (lr > 1) {
+    const take = Math.min(500, lr - 1); // scan up to last 500 heartbeat lines
+    const vals = hb.getRange(lr - take + 1, 1, take, 9).getValues(); // A:I
+    const nowMs = Date.now();
+    const lookbackMs = 10 * 60 * 1000;
+    for (let i = vals.length - 1; i >= 0; i--) {
+      const [ts, , , phase, , , , itemsWrote] = vals[i];
+      if (String(phase || '').trim() !== 'BATCH_DONE') continue;
+      const t = new Date(ts).getTime();
+      if (!isNaN(t) && (nowMs - t) <= lookbackMs) {
+        recent.push({ t, wrote: Number(itemsWrote) || 0 });
+      } else if ((nowMs - t) > lookbackMs) {
+        // older than window; stop scanning backwards
+        break;
+      }
+    }
+  }
+  let rowsPerMin = 0;
+  if (recent.length > 0) {
+    const wrote = recent.reduce((s, r) => s + r.wrote, 0);
+    const oldest = recent[recent.length - 1].t;
+    const newest = recent[0].t;
+    const windowMs = Math.max(60000, Math.abs(newest - oldest)); // avoid tiny/zero window
+    rowsPerMin = wrote * 60000 / windowMs;
+  }
+  const etaMins = rowsPerMin > 0 ? (remaining / rowsPerMin) : NaN;
+  const etaHHMM = isNaN(etaMins)
+    ? '—'
+    : (function(m){ const h=Math.floor(m/60); const mm=Math.round(m%60); return h+'h '+mm+'m'; })(etaMins);
+  // --- Write header (row 3) if missing; append snapshot from row 4 downward in col M→ ---
+  const COL_M = 13;           // column M
+  const HEADER_ROW = 3;       // leave row 1 fully for heartbeat header; row 2 untouched
+  const FIRST_DATA_ROW = 4;
+  const headers = ['ETA Timestamp','Remaining','Rows/min (10m)','ETA (mins)','ETA (hh:mm)','Done/Total'];
+  const headerNow = hb.getRange(HEADER_ROW, COL_M, 1, headers.length).getValues()[0].map(String);
+  const headerMatch = headers.every((h, idx) => (headerNow[idx] || '').trim() === h);
+  if (!headerMatch) {
+    hb.getRange(HEADER_ROW, COL_M, 1, headers.length)
+      .setValues([headers])
+      .setFontWeight('bold');
+  }
+  const row = [
+    ns_now_(),
+    remaining,
+    rowsPerMin ? rowsPerMin.toFixed(1) : '—',
+    rowsPerMin ? Math.round(etaMins) : '—',
+    etaHHMM,
+    `${done}/${totalRows}`
+  ];
+  // Append at the bottom—use the sheet's last non-empty row + 1 (never row 1)
+  const nextRow = Math.max(hb.getLastRow() + 1, FIRST_DATA_ROW);
+  hb.getRange(nextRow, COL_M, 1, row.length).setValues([row]);
+}
+/** One-off update */
+function ns_updateEtaNow() {
+  ns_updateEtaBanner();
+}
+/** Auto-refresh trigger every minute (appends snapshots each time) */
+function createEtaTrigger() {
+  ScriptApp.getProjectTriggers()
+    .filter(t => t.getHandlerFunction() === 'ns_updateEtaBanner')
+    .forEach(t => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger('ns_updateEtaBanner').timeBased().everyMinutes(1).create();
+}
+function deleteEtaTrigger() {
+  ScriptApp.getProjectTriggers()
+    .filter(t => t.getHandlerFunction() === 'ns_updateEtaBanner')
+    .forEach(t => ScriptApp.deleteTrigger(t));
+}
+function ns_workersStatus() {
+  const cfg = NS_BATCH_CFG;
+  const ss = SpreadsheetApp.getActive();
+  const hb = ns_statusInit_(); // ensure sheet exists
+  const props = PropertiesService.getScriptProperties();
+  const shards = {
+    A: [2, 8350],
+    B: [8351, 16700],
+    C: [16701, 25050],
+    D: [25051, 33413]
+  };
+  // 1) Triggers present?
+  const triggerNames = new Set(
+    ScriptApp.getProjectTriggers().map(t => t.getHandlerFunction())
+  );
+  // 2) Build last-run picture per worker from Heartbeat (A:I)
+  const lr = hb.getLastRow();
+  const byWorker = {}; // { A: { runId, startTs, endTs, lastBatchTs, wrote10m, windowMs10m } ... }
+  const nowMs = Date.now();
+  const lookbackMs = 10 * 60 * 1000;
+  if (lr > 1) {
+    const take = Math.min(1000, lr - 1);
+    const vals = hb.getRange(lr - take + 1, 1, take, 9).getValues(); // A..I
+    // Walk newest→oldest so we capture the latest runId quickly
+    for (let i = vals.length - 1; i >= 0; i--) {
+      const [ts, worker, runId, phase, batchStart, size, itemsTried, itemsWrote/*, elapsed*/] = vals[i];
+      const w = String(worker || '').trim();
+      if (!w) continue;
+      byWorker[w] = byWorker[w] || {
+        runId: null, startTs: null, endTs: null,
+        lastBatchTs: null, wrote10m: 0, windowOldest: null, windowNewest: null
+      };
+      const t = new Date(ts).getTime();
+      if (String(phase).trim() === 'START') {
+        if (!byWorker[w].runId) byWorker[w].runId = runId;
+        if (!byWorker[w].startTs && (!byWorker[w].runId || byWorker[w].runId === runId)) {
+          byWorker[w].startTs = t;
+        }
+      } else if (String(phase).trim() === 'END') {
+        if (!byWorker[w].runId) byWorker[w].runId = runId;
+        if (!byWorker[w].endTs && (!byWorker[w].runId || byWorker[w].runId === runId)) {
+          byWorker[w].endTs = t;
+        }
+      } else if (String(phase).trim() === 'BATCH_DONE') {
+        if (nowMs - t <= lookbackMs) {
+          byWorker[w].wrote10m += Number(itemsWrote) || 0;
+          byWorker[w].windowNewest = byWorker[w].windowNewest == null ? t : Math.max(byWorker[w].windowNewest, t);
+          byWorker[w].windowOldest = byWorker[w].windowOldest == null ? t : Math.min(byWorker[w].windowOldest, t);
+        }
+        if (!byWorker[w].lastBatchTs) byWorker[w].lastBatchTs = t;
+      }
+    }
+  }
+  // 3) Build status rows
+  const headers = [
+    'Worker','Trigger','Running now','Rows/min (10m)',
+    'Quad Progress (done/total)','Remaining','Last Batch (ago)','Run Started (ago)'
+  ];
+  const out = [headers];
+  for (const [w, [start, end]] of Object.entries(shards)) {
+    // Trigger present?
+    const trigName = `runNuSkinWorker${w}`;
+    const hasTrigger = triggerNames.has(trigName);
+    // Checkpoint/remaining
+    const key = `NS_WORKER_${w}_NEXT_ROW`;
+    let nextRow = Number(props.getProperty(key)) || start;
+    if (!isFinite(nextRow) || nextRow < start) nextRow = start;
+    const shardTotal = end - start + 1;
+    const done = Math.max(0, Math.min(shardTotal, nextRow - start));
+    const remaining = Math.max(0, shardTotal - done);
+    // From heartbeat
+    const r = byWorker[w] || {};
+    const rowsPerMin = (r.wrote10m && r.windowNewest && r.windowOldest && r.windowNewest > r.windowOldest)
+      ? (r.wrote10m * 60000 / (r.windowNewest - r.windowOldest))
+      : 0;
+    // "Running now" = saw START with no END and within runtime window
+    const runtimeWindow = (cfg.MAX_RUNTIME_MS || (5*60*1000)) + 30000; // +30s grace
+    const runningNow = (r.startTs && !r.endTs && (nowMs - r.startTs) <= runtimeWindow);
+    const lastBatchAgo = r.lastBatchTs ? ns_humanAgo_(nowMs - r.lastBatchTs) : '—';
+    const runStartAgo  = r.startTs     ? ns_humanAgo_(nowMs - r.startTs)     : '—';
+    out.push([
+      w,
+      hasTrigger ? '✅' : '❌',
+      runningNow ? '🟢 Yes' : '⚪ No',
+      rowsPerMin ? rowsPerMin.toFixed(1) : '—',
+      `${done}/${shardTotal}`,
+      remaining,
+      lastBatchAgo,
+      runStartAgo
+    ]);
+    // Also log
+    Logger.log(
+      `Worker ${w} | trigger=${hasTrigger} running=${runningNow} rpm=${rowsPerMin.toFixed(1)} ` +
+      `progress=${done}/${shardTotal} remaining=${remaining} lastBatch=${lastBatchAgo} started=${runStartAgo}`
+    );
+  }
+  // 4) Write a small status table to a side sheet
+  const name = 'NuSkin Workers Status';
+  const sh = ss.getSheetByName(name) || ss.insertSheet(name);
+  sh.clearContents();
+  sh.getRange(1,1,out.length,out[0].length).setValues(out);
+  sh.setFrozenRows(1);
+  // nice widths
+  const widths = [70,70,110,120,180,100,140,140];
+  widths.forEach((w, i) => sh.setColumnWidth(i+1, w));
+}
+function ns_humanAgo_(ms) {
+  if (!ms || ms < 0) return '—';
+  const s = Math.floor(ms/1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s/60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m/60);
+  const mm = m % 60;
+  return `${h}h ${mm}m`;
+}
